@@ -1,76 +1,87 @@
-// Entry program for the post-x-the-agent-builds-a-game bounty (Node 22, stdlib only).
+// post-x entrypoint (Node 22, standard library only).
 //
-// The entry itself is an X post carrying the video: this program's only job is to
-// copy POST.json from the repository root into the output directory, where the
-// house reads it and checks the post. It prints nothing on success.
+// What this entry is: one X post carrying the video. The grader runs this
+// file, and its whole job is to hand over POST.json — the pointer to that
+// post — so the house can check it. Nothing is printed when it works; every
+// failure prints a single line and exits non-zero.
 //
-// Outside the grader's sandbox, MAKEFUN_BOT_DIR and MAKEFUN_OUTPUT_DIR stand in
-// for /bot and /output:
+// Local rehearsal without the sandbox paths:
 //   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
-const BOT_DIR = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-// Plain-JavaScript error text: no TypeScript-only syntax anywhere in this
-// file, so a stock `node main.ts` runs it as-is.
-function errText(err) {
-  return err instanceof Error ? err.message : String(err);
+function describeProblem(value: unknown): string {
+  return value instanceof Error ? value.message : String(value);
 }
 
-function fail(message) {
-  console.error(message);
+function abort(detail: string): never {
+  console.error(detail);
   process.exit(1);
 }
 
-try {
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-} catch (err) {
-  fail(`could not create the output directory ${OUTPUT_DIR}: ${errText(err)}`);
+function envDir(name: string, fallback: string): string {
+  const given = process.env[name];
+  return given === undefined || given === '' ? fallback : given;
 }
 
-const source = join(BOT_DIR, 'POST.json');
-const target = join(OUTPUT_DIR, 'POST.json');
-
-// Read and parse are separate steps with separate messages: a missing file
-// is not "bad JSON", and a parse error is not a missing file.
-let raw;
-try {
-  raw = readFileSync(source, 'utf8');
-} catch (err) {
-  fail(`could not read POST.json at ${source}: ${errText(err)}`);
+function readPostPointer(botDir: string): { text: string; parsed: unknown } {
+  const location = join(botDir, 'POST.json');
+  let text: string;
+  try {
+    text = readFileSync(location, 'utf8');
+  } catch (problem) {
+    abort(`cannot read POST.json from ${location}: ${describeProblem(problem)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (problem) {
+    abort(`POST.json at ${location} is not JSON: ${describeProblem(problem)}`);
+  }
+  return { text, parsed };
 }
 
-let post;
-try {
-  post = JSON.parse(raw);
-} catch (err) {
-  fail(`POST.json is not valid JSON: ${errText(err)}`);
+function checkPointerShape(parsed: unknown): void {
+  const usable =
+    typeof parsed === 'object' &&
+    parsed !== null &&
+    !Array.isArray(parsed) &&
+    typeof (parsed as { url?: unknown }).url === 'string' &&
+    ((parsed as { url: string }).url as string).length > 0;
+  if (!usable) {
+    // An empty object, an array, a null, or a missing/blank url would all
+    // parse cleanly yet point at no post. Stop here instead of handing the
+    // house a pointer it cannot follow.
+    abort('POST.json must name the post: a JSON object with a non-empty "url" string');
+  }
 }
 
-// Refuse to hand the house a file it cannot use: POST.json must be a JSON
-// object carrying the post's URL in a non-empty string `url` field. A bare
-// `null`, `[]` or `{}` parses fine but names no post, so it fails here
-// instead of silently shipping an invalid entry.
-if (
-  typeof post !== 'object' ||
-  post === null ||
-  Array.isArray(post) ||
-  typeof post.url !== 'string' ||
-  post.url.length === 0
-) {
-  fail('POST.json must be a JSON object with a non-empty string "url" field');
+function publishPointer(outDir: string, text: string): void {
+  const destination = join(outDir, 'POST.json');
+  const staging = join(outDir, `.POST.json.staging-${process.pid}`);
+  try {
+    writeFileSync(staging, text);
+    renameSync(staging, destination);
+  } catch (problem) {
+    abort(`cannot publish POST.json to ${destination}: ${describeProblem(problem)}`);
+  }
 }
 
-// Publish atomically: write the validated bytes to a temp file beside the
-// target, then rename over the target, so the house never reads a
-// half-copied POST.json if the run dies mid-write.
-const tmp = join(OUTPUT_DIR, `.POST.json.tmp-${process.pid}`);
-try {
-  writeFileSync(tmp, raw);
-  renameSync(tmp, target);
-} catch (err) {
-  fail(`could not write POST.json to ${target}: ${errText(err)}`);
+function main(): void {
+  const botDir = resolve(envDir('MAKEFUN_BOT_DIR', '/bot'));
+  const outDir = resolve(envDir('MAKEFUN_OUTPUT_DIR', '/output'));
+  try {
+    mkdirSync(outDir, { recursive: true });
+  } catch (problem) {
+    abort(`cannot prepare the output directory ${outDir}: ${describeProblem(problem)}`);
+  }
+  if (!existsSync(join(botDir, 'POST.json'))) {
+    abort(`no POST.json found in ${botDir}`);
+  }
+  const { text, parsed } = readPostPointer(botDir);
+  checkPointerShape(parsed);
+  publishPointer(outDir, text);
 }
+
+main();
