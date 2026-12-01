@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>POPPY RUN — built from one prompt</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; background: #0b0f14; }
+  body {
+    font-family: "DejaVu Sans", "Noto Sans", sans-serif;
+    color: #e8f0e8; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; overflow: hidden;
+  }
+  header { text-align: center; margin-bottom: 14px; }
+  h1 {
+    font-size: 56px; letter-spacing: 4px; font-weight: 900;
+    background: linear-gradient(90deg, #fbbf24, #f472b6, #a78bfa);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { font-size: 22px; color: #8fa3a0; margin-top: 6px; letter-spacing: 2px; }
+  #hud {
+    display: flex; gap: 44px; margin-bottom: 14px;
+    font-size: 30px; font-weight: 700;
+  }
+  #hud span b { color: #fbbf24; }
+  #hud .flag b { color: #4ade80; }
+  canvas {
+    background: linear-gradient(#7ec8f7 0%, #bfe8ff 62%, #8fd07a 62%, #6db35e 100%);
+    border: 4px solid #1f3d2b; border-radius: 18px;
+    box-shadow: 0 0 60px rgba(251, 191, 36, 0.25);
+  }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    background: rgba(11, 15, 20, 0.72); border-radius: 18px;
+  }
+  #wrap { position: relative; }
+  #overlay h2 { font-size: 62px; font-weight: 900; letter-spacing: 3px; }
+  #overlay p { font-size: 26px; color: #cbd5d1; margin-top: 14px; max-width: 700px; }
+  #overlay .key {
+    display: inline-block; margin-top: 26px; padding: 12px 30px;
+    border: 3px solid #fbbf24; border-radius: 12px; color: #fbbf24;
+    font-size: 26px; font-weight: 700;
+  }
+  footer { margin-top: 18px; font-size: 22px; color: #64748b; letter-spacing: 1px; max-width: 1000px; text-align: center; line-height: 1.4; }
+  footer b { color: #fbbf24; }
+  #state { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>POPPY RUN</h1>
+  <div class="sub">built from ONE prompt by an AI agent</div>
+</header>
+<div id="hud">
+  <span>KOIN <b id="coins">0/5</b></span>
+  <span class="flag">BENDERA <b id="flag">BELUM</b></span>
+  <span>WAKTU <b id="time">0.0s</b></span>
+</div>
+<div id="wrap">
+  <canvas id="game" width="880" height="1180"></canvas>
+  <div id="overlay">
+    <h2 id="ov-title">SIAP?</h2>
+    <p id="ov-text">Satu prompt. Satu game. Tonton sampai bendera.</p>
+    <div class="key" id="ov-key">KETUK ATAU TEKAN SPASI UNTUK MAIN</div>
+  </div>
+</div>
+<footer>prompt: <b>"Buatkan game platformer mini: karakter bisa lompat, kumpulkan 5 koin, lalu capai bendera."</b> &nbsp;·&nbsp; make.fun</footer>
+<div id="state"></div>
+<script>
+(function () {
+  "use strict";
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+  var coinsEl = document.getElementById("coins");
+  var flagEl = document.getElementById("flag");
+  var timeEl = document.getElementById("time");
+  var overlay = document.getElementById("overlay");
+  var ovTitle = document.getElementById("ov-title");
+  var ovText = document.getElementById("ov-text");
+  var ovKey = document.getElementById("ov-key");
+  var stateEl = document.getElementById("state");
+
+  var W = 880, H = 1180;
+  var GROUND_Y = 1020;                 // top of the ground
+  var DT = 1 / 60;                      // fixed step, seconds
+  var GRAV = 2200, JUMP_V = -920, SPEED = 140;
+
+  // Level: ground with one gap, three floating platforms, flag on the last.
+  var grounds = [
+    { x: 0,   w: 430 },                  // left ground (gap 430-530)
+    { x: 530, w: 350 }                   // right ground
+  ];
+  var platforms = [
+    { x: 180, y: 860, w: 180, h: 26 },
+    { x: 480, y: 720, w: 180, h: 26 },
+    { x: 700, y: 580, w: 180, h: 26 }
+  ];
+  var flag = { x: 800, y: 580 };        // pole base sits on platform 3
+  var coinSpots = [
+    { x: 120, y: 950 },                  // on the ground, first steps
+    { x: 270, y: 790 },                  // above platform 1
+    { x: 480, y: 640 },                  // floating over the gap
+    { x: 570, y: 650 },                  // above platform 2
+    { x: 800, y: 510 }                   // at the flag
+  ];
+
+  var params = new URLSearchParams(location.search);
+  var DEMO = params.get("demo") === "1";
+  var SHOT_START = params.get("shot") === "start";
+  var FRAME_MS = params.get("frame"); // staged frame: sim to this ms, draw once
+  var FRAME_MODE = FRAME_MS !== null;
+
+  var hero, coins, collected, won, started, elapsed, lastTick, acc;
+
+  function reset() {
+    hero = { x: 70, y: GROUND_Y - 64, w: 44, h: 64, vx: 0, vy: 0, onGround: true, face: 1 };
+    coins = coinSpots.map(function (c) { return { x: c.x, y: c.y, taken: false }; });
+    collected = 0;
+    won = false;
+    started = false;
+    elapsed = 0;
+    acc = 0;
+    lastTick = performance.now();
+    updateHud();
+  }
+
+  function groundTopAt(x) {
+    for (var i = 0; i < grounds.length; i++) {
+      var g = grounds[i];
+      if (x >= g.x && x < g.x + g.w) return GROUND_Y;
+    }
+    return Infinity; // over the gap: no ground
+  }
+
+  function supportUnder(x, y, h) {
+    // Highest solid top at/below the hero's feet that the hero stands on.
+    var best = groundTopAt(x + hero.w / 2);
+    for (var i = 0; i < platforms.length; i++) {
+      var p = platforms[i];
+      if (x + hero.w > p.x && x < p.x + p.w && y + h <= p.y + 14) {
+        if (p.y < best) best = p.y;
+      }
+    }
+    return best;
+  }
+
+  function updateHud() {
+    coinsEl.textContent = collected + "/5";
+    flagEl.textContent = won ? "CAPAI!" : "BELUM";
+    timeEl.textContent = elapsed.toFixed(1) + "s";
+  }
+
+  function showOverlay(title, text, key) {
+    ovTitle.textContent = title;
+    ovText.textContent = text;
+    ovKey.textContent = key;
+    overlay.style.display = "flex";
+  }
+  function hideOverlay() { overlay.style.display = "none"; }
+
+  function start() {
+    if (won) reset();
+    started = true;
+    hideOverlay();
+    lastTick = performance.now();
+    acc = 0;
+  }
+
+  // Demo autopilot: always run right; jump for gaps, coins above, and platforms ahead.
+  function autopilot() {
+    var cx = hero.x + hero.w / 2;
+    var feet = hero.y + hero.h;
+    var wantJump = false;
+    if (hero.onGround) {
+      // Gap ahead: ground disappears within the next 70 px and resumes
+      // within 180 px (a bounded gap — not the right wall, where the
+      // ground ends for good).
+      if (groundTopAt(cx + 70) === Infinity && groundTopAt(cx) !== Infinity &&
+          groundTopAt(cx + 180) !== Infinity) { wantJump = true; }
+      // A platform edge ahead and above: jump to climb onto it.
+      // Lookahead 130 px: the jump must start before the hero runs off
+      // the platform he stands on (platforms are 180 px wide).
+      for (var i = 0; i < platforms.length; i++) {
+        var p = platforms[i];
+        if (p.x - cx > 0 && p.x - cx < 130 && p.y < feet - 40) { wantJump = true; }
+      }
+      // NOTE: no jump for coins — every coin sits where the hero stands
+      // while climbing (on a platform, or on the ground), so jumping for
+      // one only launches the hero off his platform into the gap.
+    }
+    // Running jump: extra air speed so the 100 px gap is clearable at run speed.
+    hero.vx = hero.onGround ? SPEED : SPEED * 1.6;
+    if (wantJump) { hero.vy = JUMP_V; hero.onGround = false; }
+  }
+
+  function step() {
+    elapsed += DT;
+    if (DEMO) autopilot();
+    hero.vy += GRAV * DT;
+    var prevFeet = hero.y + hero.h;
+    hero.x += hero.vx * DT;
+    hero.y += hero.vy * DT;
+    if (hero.x < 0) hero.x = 0;
+    if (hero.x + hero.w > W) hero.x = W - hero.w;
+
+    // Landing: only when falling and the feet cross a support top this step.
+    if (hero.vy >= 0) {
+      var top = supportUnder(hero.x, hero.y, hero.h);
+      if (prevFeet <= top + 1 && hero.y + hero.h >= top) {
+        hero.y = top - hero.h;
+        hero.vy = 0;
+        hero.onGround = true;
+      } else if (hero.y + hero.h > H) {
+        // Fell through the gap: respawn at the start, keep the coins.
+        hero.x = 70; hero.y = GROUND_Y - hero.h; hero.vy = 0; hero.onGround = true;
+      } else {
+        hero.onGround = false;
+      }
+    } else {
+      hero.onGround = false;
+    }
+
+    // Coins: overlap of the hero box with the coin circle.
+    for (var i = 0; i < coins.length; i++) {
+      var c = coins[i];
+      if (c.taken) continue;
+      var dx = Math.abs(c.x - (hero.x + hero.w / 2));
+      var dy = Math.abs(c.y - (hero.y + hero.h / 2));
+      if (dx < 44 && dy < 52) { c.taken = true; collected += 1; }
+    }
+
+    // Flag: touch the pole while up at platform level (not from the ground below).
+    if (!won && hero.x + hero.w >= flag.x - 8 && hero.x <= flag.x + 16 &&
+        hero.y < flag.y && hero.y + hero.h > flag.y - 130) {
+      won = true;
+      updateHud();
+      showOverlay(collected === 5 ? "MENANG!" : "BENDERA!",
+        collected === 5
+          ? "5 koin + bendera — satu prompt bikin semua ini."
+          : "Bendera dicapai dengan " + collected + "/5 koin.",
+        DEMO ? "MAIN LAGI OTOMATIS…" : "TEKAN SPASI UNTUK MAIN LAGI");
+      if (DEMO && !FRAME_MODE) setTimeout(function () { reset(); start(); }, 1600);
+    }
+    updateHud();
+    stateEl.textContent = JSON.stringify({
+      x: Math.round(hero.x), y: Math.round(hero.y),
+      coins: collected, won: won, t: +elapsed.toFixed(2)
+    });
+  }
+
+  function drawCoin(c, now) {
+    var bob = Math.sin(now / 300 + c.x) * 4;
+    var pulse = 15 + Math.sin(now / 180) * 2;
+    ctx.fillStyle = "#fbbf24";
+    ctx.beginPath();
+    ctx.arc(c.x, c.y + bob, pulse, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#b45309";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = "#fef3c7";
+    ctx.font = "900 22px 'DejaVu Sans', sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("$", c.x, c.y + bob + 1);
+  }
+
+  function draw() {
+    var now = performance.now();
+    // Sky
+    var sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, "#7ec8f7");
+    sky.addColorStop(0.55, "#bfe8ff");
+    sky.addColorStop(0.551, "#8fd07a");
+    sky.addColorStop(1, "#6db35e");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+    // Sun + clouds
+    ctx.fillStyle = "#fde68a";
+    ctx.beginPath(); ctx.arc(760, 130, 52, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    [[150, 150], [420, 90], [640, 220]].forEach(function (cl) {
+      ctx.beginPath();
+      ctx.ellipse(cl[0], cl[1], 70, 24, 0, 0, Math.PI * 2);
+      ctx.ellipse(cl[0] + 46, cl[1] + 8, 52, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    // Ground blocks
+    grounds.forEach(function (g) {
+      ctx.fillStyle = "#8a5a2b";
+      ctx.fillRect(g.x, GROUND_Y, g.w, H - GROUND_Y);
+      ctx.fillStyle = "#4ade80";
+      ctx.fillRect(g.x, GROUND_Y, g.w, 26);
+      ctx.fillStyle = "rgba(0,0,0,0.12)";
+      for (var bx = g.x + 26; bx < g.x + g.w - 10; bx += 64) {
+        ctx.fillRect(bx, GROUND_Y + 46, 34, 10);
+      }
+    });
+    // Platforms
+    platforms.forEach(function (p) {
+      ctx.fillStyle = "#8a5a2b";
+      ctx.fillRect(p.x, p.y, p.w, p.h);
+      ctx.fillStyle = "#4ade80";
+      ctx.fillRect(p.x, p.y, p.w, 10);
+    });
+    // Flag pole + waving flag
+    ctx.strokeStyle = "#334155";
+    ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(flag.x, flag.y); ctx.lineTo(flag.x, flag.y - 130); ctx.stroke();
+    var wave = Math.sin(now / 240) * 6;
+    ctx.fillStyle = "#ef4444";
+    ctx.beginPath();
+    ctx.moveTo(flag.x, flag.y - 130);
+    ctx.lineTo(flag.x + 62, flag.y - 118 + wave);
+    ctx.lineTo(flag.x, flag.y - 100);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#fbbf24";
+    ctx.beginPath(); ctx.arc(flag.x, flag.y - 132, 8, 0, Math.PI * 2); ctx.fill();
+    // Coins
+    coins.forEach(function (c) { if (!c.taken) drawCoin(c, now); });
+    // Hero: red cap, blue overalls, simple run bob
+    var hx = hero.x, hy = hero.y;
+    var bob = hero.onGround && started ? Math.sin(now / 90) * 2 : 0;
+    ctx.fillStyle = "#2563eb";                       // body
+    ctx.beginPath(); ctx.roundRect(hx + 6, hy + 26 + bob, 32, 38, 8); ctx.fill();
+    ctx.fillStyle = "#f8fafc";                       // face
+    ctx.beginPath(); ctx.arc(hx + 22, hy + 16 + bob, 15, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ef4444";                       // cap
+    ctx.beginPath(); ctx.arc(hx + 22, hy + 10 + bob, 15, Math.PI, 0); ctx.fill();
+    ctx.fillRect(hx + 22, hy + 8 + bob, 20, 6);
+    ctx.fillStyle = "#0f172a";                       // eyes
+    ctx.beginPath(); ctx.arc(hx + 28, hy + 15 + bob, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(hx + 36, hy + 15 + bob, 2.5, 0, Math.PI * 2); ctx.fill();
+    // Label
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    ctx.font = "700 20px 'DejaVu Sans', sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText("POPPY RUN · make.fun", W - 14, H - 12);
+  }
+
+  function loop(now) {
+    if (started && !won) {
+      acc += now - lastTick;
+      var guard = 0;
+      while (acc >= DT * 1000 && guard < 8) { step(); acc -= DT * 1000; guard += 1; }
+    }
+    lastTick = now;
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function setDir(x) { hero.vx = x * SPEED; }
+  window.addEventListener("keydown", function (e) {
+    if (e.key === " " || e.key === "Enter") { if (!started) start(); e.preventDefault(); return; }
+    if (!started || won) return;
+    if (e.key === "ArrowLeft" || e.key === "a") setDir(-1);
+    else if (e.key === "ArrowRight" || e.key === "d") setDir(1);
+    else if ((e.key === "ArrowUp" || e.key === "w") && hero.onGround) { hero.vy = JUMP_V; hero.onGround = false; }
+    if (e.key.indexOf("Arrow") === 0) e.preventDefault();
+  });
+  window.addEventListener("keyup", function (e) {
+    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "ArrowRight" || e.key === "d") {
+      if (!DEMO) hero.vx = 0;
+    }
+  });
+  overlay.addEventListener("click", function () { if (!started) start(); });
+  canvas.addEventListener("click", function () { if (!started) start(); });
+
+  reset();
+  showOverlay("SIAP?", "Satu prompt. Satu game. Tonton sampai bendera.", "KETUK ATAU TEKAN SPASI UNTUK MAIN");
+  if (FRAME_MODE) {
+    // Staged frame: simulate deterministically to FRAME_MS, draw once, stop.
+    var frameMs = parseInt(FRAME_MS, 10) || 0;
+    if (frameMs > 0) { started = true; hideOverlay(); }
+    var steps = Math.round(frameMs / (DT * 1000));
+    for (var s = 0; s < steps; s++) { if (won) break; step(); }
+    updateHud();
+    stateEl.textContent = JSON.stringify({
+      x: Math.round(hero.x), y: Math.round(hero.y),
+      coins: collected, won: won, t: +elapsed.toFixed(2)
+    }) + "\n";
+    draw();
+  } else {
+    if (DEMO && !SHOT_START) setTimeout(start, 700);
+    requestAnimationFrame(loop);
+  }
+})();
+</script>
+</body>
+</html>
